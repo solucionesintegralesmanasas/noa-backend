@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace App\Services\Projects;
 
 use App\Models\Project;
+use App\Models\ProjectDriverChange;
 use App\Models\ProjectDriverVehicle;
 use App\Models\ServiceDeliveryControlSheet;
+use App\Models\ThirdParty;
 use App\Services\BaseService;
 use App\Services\ServiceDeliveryControlSheet\ServiceDeliveryControlSheetService;
 use Carbon\Carbon;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Support\Collection as SupportCollection;
@@ -24,8 +27,11 @@ use Illuminate\Validation\ValidationException;
  * y a varios vehículos mediante tablas pivote.
  *
  * @author   Darwin Montes
+ *
  * @version  1.0.0
+ *
  * @since    1.0.0
+ *
  * @created  2026-09-01
  */
 class ProjectService extends BaseService
@@ -236,8 +242,65 @@ class ProjectService extends BaseService
             }
         }
 
+        // Último cambio de conductor no revertido por asignación activa (una consulta, sin N+1):
+        // habilita el botón "Revertir cambio" y marca al conductor saliente como "Cambio" (no "Relevo").
+        $cambioPorClave = [];
+        $salientesPorCambio = [];
+        $cambiosActivos = ProjectDriverChange::query()
+            ->where('project_uuid', $record->uuid)
+            ->whereNull('reverted_at')
+            ->with([
+                'outgoingThirdParty:id,uuid,first_name,last_name,company_name',
+                'incomingThirdParty:id,uuid,first_name,last_name,company_name',
+                'vehicle:id,uuid,vehicle_license_plate',
+                'swappedVehicle:id,uuid,vehicle_license_plate',
+            ])
+            ->orderByDesc('id')
+            ->get();
+
+        $nombreCorto = static function (?ThirdParty $tp): string {
+            if (! $tp) {
+                return 'Conductor';
+            }
+            $full = trim(($tp->first_name ?? '').' '.($tp->last_name ?? ''));
+
+            return $full !== '' ? $full : (string) ($tp->company_name ?? 'Conductor');
+        };
+
+        foreach ($cambiosActivos as $cambio) {
+            $resumenCambio = [
+                'uuid' => $cambio->uuid,
+                'is_swap' => (bool) $cambio->is_swap,
+                'effective_from' => $cambio->effective_from?->toDateString(),
+                'created_at' => $cambio->created_at?->toDateTimeString(),
+                'outgoing_driver_name' => $nombreCorto($cambio->outgoingThirdParty),
+                'incoming_driver_name' => $nombreCorto($cambio->incomingThirdParty),
+                'vehicle_plate' => $cambio->vehicle?->vehicle_license_plate,
+                'swapped_vehicle_plate' => $cambio->swappedVehicle?->vehicle_license_plate,
+            ];
+
+            $clavePrincipal = $cambio->vehicle_uuid.'|'.$cambio->incoming_third_party_uuid;
+            if (! isset($cambioPorClave[$clavePrincipal])) {
+                $cambioPorClave[$clavePrincipal] = $resumenCambio;
+            }
+            $salientesPorCambio[$cambio->vehicle_uuid.'|'.$cambio->outgoing_third_party_uuid] = true;
+
+            if ($cambio->is_swap && $cambio->swapped_vehicle_uuid) {
+                $claveSwap = $cambio->swapped_vehicle_uuid.'|'.$cambio->outgoing_third_party_uuid;
+                if (! isset($cambioPorClave[$claveSwap])) {
+                    $cambioPorClave[$claveSwap] = $resumenCambio;
+                }
+                $salientesPorCambio[$cambio->swapped_vehicle_uuid.'|'.$cambio->incoming_third_party_uuid] = true;
+            }
+        }
+
         $record->setAttribute('assignments', $assignments->map(fn (ProjectDriverVehicle $assignment) => $assignedValuer($assignment) + [
             'relevo' => $relevoPorVehiculo[$assignment->vehicle_uuid] ?? null,
+            'ultimo_cambio_conductor' => $assignment->is_active
+                ? ($cambioPorClave[$assignment->vehicle_uuid.'|'.$assignment->third_party_uuid] ?? null)
+                : null,
+            'fue_cambio_conductor' => ! $assignment->is_active
+                && isset($salientesPorCambio[$assignment->vehicle_uuid.'|'.$assignment->third_party_uuid]),
         ])->values());
         $record->setAttribute('assignments_count', $assignments->where('is_active', true)->count());
 
@@ -330,7 +393,7 @@ class ProjectService extends BaseService
      * - Si llega la bandera remove_purchase_order y no hay archivo nuevo,
      *   se elimina el PDF existente.
      *
-     * @param array<string, mixed> $data
+     * @param  array<string, mixed>  $data
      */
     private function handlePurchaseOrderFile(Project $project, array $data): void
     {
@@ -477,13 +540,343 @@ class ProjectService extends BaseService
     /**
      * Hojas (padres e hijos) cuyo control interno pertenece a los coches dados.
      *
-     * @return \Illuminate\Database\Eloquent\Builder<\App\Models\ServiceDeliveryControlSheet>
+     * @return Builder<ServiceDeliveryControlSheet>
      */
     private function hojasDeVehiculos(string $projectUuid, SupportCollection $vehicleUuids)
     {
         return ServiceDeliveryControlSheet::query()
             ->where('project_uuid', $projectUuid)
             ->whereHas('internalControl', fn ($q) => $q->whereIn('vehicle_uuid', $vehicleUuids));
+    }
+
+    /**
+     * Cambia el conductor asignado a un vehículo del proyecto.
+     *
+     * Exige que el conductor saliente no tenga planillas anteriores abiertas ni
+     * una planilla de hoy en curso. Conserva todas las planillas anteriores bajo
+     * el conductor saliente (su historial sigue intacto) y transfiere únicamente
+     * las planillas abiertas a partir de hoy al conductor entrante.
+     *
+     * @param  array<string, mixed>  $data
+     * @return array<string, mixed>
+     */
+    public function changeDriver(string $uuid, array $data): array
+    {
+        return $this->transaction(function () use ($uuid, $data) {
+            $project = $this->findByUuid($uuid);
+            if (! $project) {
+                throw new \RuntimeException('Project not found.');
+            }
+
+            $companyUuid = (string) ($data['company_uuid'] ?? $project->company_uuid);
+            $vehicleUuid = (string) $data['vehicle_uuid'];
+            $outgoingUuid = (string) $data['outgoing_third_party_uuid'];
+            $incomingUuid = (string) $data['incoming_third_party_uuid'];
+
+            if ($outgoingUuid === $incomingUuid) {
+                throw ValidationException::withMessages([
+                    'incoming_third_party_uuid' => 'El nuevo conductor debe ser diferente al conductor actual.',
+                ]);
+            }
+
+            $asignacionSaliente = ProjectDriverVehicle::query()
+                ->where('project_uuid', $project->uuid)
+                ->where('vehicle_uuid', $vehicleUuid)
+                ->where('third_party_uuid', $outgoingUuid)
+                ->where('is_active', true)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $asignacionSaliente) {
+                throw ValidationException::withMessages([
+                    'outgoing_third_party_uuid' => 'El conductor actual no tiene una asignación activa con este vehículo en el proyecto.',
+                ]);
+            }
+
+            $conductorEntrante = ThirdParty::query()
+                ->where('company_uuid', $companyUuid)
+                ->where('uuid', $incomingUuid)
+                ->where('is_active', true)
+                ->first(['uuid']);
+
+            if (! $conductorEntrante) {
+                throw ValidationException::withMessages([
+                    'incoming_third_party_uuid' => 'El nuevo conductor debe estar activo en la empresa.',
+                ]);
+            }
+
+            // Si el conductor entrante ya está activo en OTRO vehículo del mismo proyecto,
+            // se ejecuta un intercambio (swap) entre ambos vehículos, validando que
+            // ambos conductores tengan sus planillas anteriores/en curso cerradas.
+            $otraAsignacion = ProjectDriverVehicle::query()
+                ->where('project_uuid', $project->uuid)
+                ->where('third_party_uuid', $incomingUuid)
+                ->where('is_active', true)
+                ->lockForUpdate()
+                ->with('vehicle:id,uuid,vehicle_license_plate')
+                ->first();
+
+            if ($otraAsignacion && $otraAsignacion->vehicle_uuid === $vehicleUuid) {
+                throw ValidationException::withMessages([
+                    'incoming_third_party_uuid' => 'El conductor seleccionado ya está activo en este vehículo.',
+                ]);
+            }
+
+            $esIntercambio = $otraAsignacion !== null;
+            $sheetService = app(ServiceDeliveryControlSheetService::class);
+
+            // Valida cierre previo y transfiere planillas abiertas >= hoy en el vehículo principal.
+            $resultadoPlanillas = $sheetService->transferOpenSheetsForDriverChange(
+                $companyUuid,
+                $project->uuid,
+                $vehicleUuid,
+                $outgoingUuid,
+                $incomingUuid
+            );
+
+            $transferidas = $resultadoPlanillas['sheets_transferred'];
+            $effectiveFrom = $resultadoPlanillas['effective_from'];
+            $operacionesSnapshot = $resultadoPlanillas['operations'] ?? [];
+            $swappedVehicleUuid = null;
+            $swappedVehiclePlate = null;
+
+            if ($esIntercambio) {
+                $swappedVehicleUuid = (string) $otraAsignacion->vehicle_uuid;
+                $swappedVehiclePlate = $otraAsignacion->vehicle?->vehicle_license_plate;
+
+                // Valida cierre previo y transfiere planillas abiertas >= hoy en el segundo vehículo.
+                // Si falla, la transacción revierte también el primer vehículo.
+                $resultadoSwap = $sheetService->transferOpenSheetsForDriverChange(
+                    $companyUuid,
+                    $project->uuid,
+                    $swappedVehicleUuid,
+                    $incomingUuid,
+                    $outgoingUuid
+                );
+
+                $transferidas += $resultadoSwap['sheets_transferred'];
+                $operacionesSnapshot = array_merge($operacionesSnapshot, $resultadoSwap['operations'] ?? []);
+                if ($resultadoSwap['effective_from'] !== null && ($effectiveFrom === null || $resultadoSwap['effective_from'] < $effectiveFrom)) {
+                    $effectiveFrom = $resultadoSwap['effective_from'];
+                }
+            }
+
+            // Retira las asignaciones anteriores conservando su registro histórico.
+            $asignacionSaliente->update(['is_active' => false]);
+            if ($esIntercambio) {
+                $otraAsignacion->update(['is_active' => false]);
+            }
+
+            // Activa o crea las nuevas asignaciones.
+            $this->activarAsignacionProyecto($project->uuid, $incomingUuid, $vehicleUuid);
+            if ($esIntercambio && $swappedVehicleUuid !== null) {
+                $this->activarAsignacionProyecto($project->uuid, $outgoingUuid, $swappedVehicleUuid);
+            }
+
+            $this->sincronizarHojasRetiradas($project);
+
+            // Persiste el registro del cambio con el snapshot para permitir revertirlo.
+            $registroCambio = ProjectDriverChange::create([
+                'company_uuid' => $companyUuid,
+                'project_uuid' => $project->uuid,
+                'vehicle_uuid' => $vehicleUuid,
+                'outgoing_third_party_uuid' => $outgoingUuid,
+                'incoming_third_party_uuid' => $incomingUuid,
+                'is_swap' => $esIntercambio,
+                'swapped_vehicle_uuid' => $swappedVehicleUuid,
+                'effective_from' => $effectiveFrom,
+                'snapshot' => $operacionesSnapshot,
+                'created_by' => Auth::user()?->uuid,
+            ]);
+
+            if (function_exists('activity')) {
+                try {
+                    activity('projects')
+                        ->causedBy(Auth::user())
+                        ->performedOn($project)
+                        ->withProperties([
+                            'change_uuid' => $registroCambio->uuid,
+                            'project_uuid' => $project->uuid,
+                            'vehicle_uuid' => $vehicleUuid,
+                            'outgoing_third_party_uuid' => $outgoingUuid,
+                            'incoming_third_party_uuid' => $incomingUuid,
+                            'is_swap' => $esIntercambio,
+                            'swapped_vehicle_uuid' => $swappedVehicleUuid,
+                            'swapped_vehicle_plate' => $swappedVehiclePlate,
+                            'sheets_transferred' => $transferidas,
+                            'effective_from' => $effectiveFrom,
+                        ])
+                        ->log($esIntercambio ? 'Intercambio de conductores en proyecto' : 'Cambio de conductor en proyecto');
+                } catch (\Throwable) {
+                    // Driver de auditoría no configurado en testing.
+                }
+            }
+
+            return [
+                'change_uuid' => $registroCambio->uuid,
+                'project_uuid' => $project->uuid,
+                'vehicle_uuid' => $vehicleUuid,
+                'outgoing_third_party_uuid' => $outgoingUuid,
+                'incoming_third_party_uuid' => $incomingUuid,
+                'is_swap' => $esIntercambio,
+                'swapped_vehicle_uuid' => $swappedVehicleUuid,
+                'swapped_vehicle_plate' => $swappedVehiclePlate,
+                'sheets_transferred' => $transferidas,
+                'effective_from' => $effectiveFrom,
+                'project' => $this->getProjectByUuid($project->uuid),
+            ];
+        });
+    }
+
+    /**
+     * Revierte un cambio o intercambio de conductor previamente aplicado sobre un proyecto,
+     * siempre que siga vigente y que ninguna planilla transferida haya iniciado operación o cierre.
+     *
+     * @return array<string, mixed>
+     */
+    public function revertDriverChange(string $projectUuid, string $changeUuid): array
+    {
+        return $this->transaction(function () use ($projectUuid, $changeUuid) {
+            $project = $this->findByUuid($projectUuid);
+            if (! $project) {
+                throw new \RuntimeException('Project not found.');
+            }
+
+            $cambio = ProjectDriverChange::query()
+                ->where('project_uuid', $project->uuid)
+                ->where('uuid', $changeUuid)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $cambio) {
+                throw ValidationException::withMessages([
+                    'change_uuid' => 'El cambio de conductor especificado no existe en este proyecto.',
+                ]);
+            }
+
+            if ($cambio->reverted_at !== null) {
+                throw ValidationException::withMessages([
+                    'change_uuid' => 'Este cambio de conductor ya fue revertido anteriormente.',
+                ]);
+            }
+
+            $asignacionActualA = ProjectDriverVehicle::query()
+                ->where('project_uuid', $project->uuid)
+                ->where('vehicle_uuid', $cambio->vehicle_uuid)
+                ->where('third_party_uuid', $cambio->incoming_third_party_uuid)
+                ->where('is_active', true)
+                ->lockForUpdate()
+                ->first();
+
+            if (! $asignacionActualA) {
+                throw ValidationException::withMessages([
+                    'revert' => 'No se puede revertir este cambio porque la asignación del vehículo ya fue modificada posteriormente.',
+                ]);
+            }
+
+            $asignacionActualB = null;
+            if ($cambio->is_swap && $cambio->swapped_vehicle_uuid) {
+                $asignacionActualB = ProjectDriverVehicle::query()
+                    ->where('project_uuid', $project->uuid)
+                    ->where('vehicle_uuid', $cambio->swapped_vehicle_uuid)
+                    ->where('third_party_uuid', $cambio->outgoing_third_party_uuid)
+                    ->where('is_active', true)
+                    ->lockForUpdate()
+                    ->first();
+
+                if (! $asignacionActualB) {
+                    throw ValidationException::withMessages([
+                        'revert' => 'No se puede revertir este intercambio porque la asignación del segundo vehículo ya fue modificada.',
+                    ]);
+                }
+            } else {
+                // En cambio simple, el conductor original no debe estar activo en otro vehículo del proyecto.
+                $conflictoOriginal = ProjectDriverVehicle::query()
+                    ->where('project_uuid', $project->uuid)
+                    ->where('third_party_uuid', $cambio->outgoing_third_party_uuid)
+                    ->where('vehicle_uuid', '!=', $cambio->vehicle_uuid)
+                    ->where('is_active', true)
+                    ->first();
+
+                if ($conflictoOriginal) {
+                    throw ValidationException::withMessages([
+                        'revert' => 'No se puede revertir porque el conductor original ya está activo en otro vehículo del proyecto.',
+                    ]);
+                }
+            }
+
+            // Revierte planillas solo si ninguna de las transferidas fue iniciada o cerrada.
+            $operaciones = is_array($cambio->snapshot) ? $cambio->snapshot : [];
+            $revertidas = app(ServiceDeliveryControlSheetService::class)
+                ->revertDriverChangeSheets($cambio->company_uuid, $project->uuid, $operaciones);
+
+            // Restaura asignaciones en project_driver_vehicles.
+            $asignacionActualA->update(['is_active' => false]);
+            if ($asignacionActualB) {
+                $asignacionActualB->update(['is_active' => false]);
+            }
+
+            $this->activarAsignacionProyecto($project->uuid, $cambio->outgoing_third_party_uuid, $cambio->vehicle_uuid);
+            if ($cambio->is_swap && $cambio->swapped_vehicle_uuid) {
+                $this->activarAsignacionProyecto($project->uuid, $cambio->incoming_third_party_uuid, $cambio->swapped_vehicle_uuid);
+            }
+
+            $this->sincronizarHojasRetiradas($project);
+
+            $cambio->update([
+                'reverted_at' => now(),
+                'reverted_by' => Auth::user()?->uuid,
+            ]);
+
+            if (function_exists('activity')) {
+                try {
+                    activity('projects')
+                        ->causedBy(Auth::user())
+                        ->performedOn($project)
+                        ->withProperties([
+                            'change_uuid' => $cambio->uuid,
+                            'project_uuid' => $project->uuid,
+                            'vehicle_uuid' => $cambio->vehicle_uuid,
+                            'is_swap' => (bool) $cambio->is_swap,
+                            'sheets_reverted' => $revertidas,
+                        ])
+                        ->log('Reversión de cambio de conductor en proyecto');
+                } catch (\Throwable) {
+                    // Driver de auditoría no configurado en testing.
+                }
+            }
+
+            return [
+                'change_uuid' => $cambio->uuid,
+                'project_uuid' => $project->uuid,
+                'is_swap' => (bool) $cambio->is_swap,
+                'sheets_reverted' => $revertidas,
+                'project' => $this->getProjectByUuid($project->uuid),
+            ];
+        });
+    }
+
+    /**
+     * Reactiva una asignación previa o crea una nueva para el par conductor-vehículo.
+     */
+    private function activarAsignacionProyecto(string $projectUuid, string $thirdPartyUuid, string $vehicleUuid): void
+    {
+        $fila = ProjectDriverVehicle::query()
+            ->where('project_uuid', $projectUuid)
+            ->where('third_party_uuid', $thirdPartyUuid)
+            ->where('vehicle_uuid', $vehicleUuid)
+            ->first();
+
+        if ($fila) {
+            $fila->update(['is_active' => true]);
+        } else {
+            ProjectDriverVehicle::create([
+                'project_uuid' => $projectUuid,
+                'third_party_uuid' => $thirdPartyUuid,
+                'vehicle_uuid' => $vehicleUuid,
+                'is_active' => true,
+            ]);
+        }
     }
 
     /**

@@ -165,6 +165,10 @@ class RoleSeeder extends Seeder
             'reports.vehicle_activity.export-excel',
             'reports.vehicle_activity.export-pdf',
 
+            'reports.mileage.index',
+            'reports.mileage.export-excel',
+            'reports.mileage.export-pdf',
+
             'vehicle_documents.index',
             'vehicle_documents.create',
             'vehicle_documents.update',
@@ -480,6 +484,10 @@ class RoleSeeder extends Seeder
             'reports.vehicle_activity.index',
             'reports.vehicle_activity.export-excel',
             'reports.vehicle_activity.export-pdf',
+
+            'reports.mileage.index',
+            'reports.mileage.export-excel',
+            'reports.mileage.export-pdf',
 
             'vehicle_documents.index',
             'vehicle_documents.create',

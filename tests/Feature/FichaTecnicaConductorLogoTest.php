@@ -96,9 +96,21 @@ class FichaTecnicaConductorLogoTest extends TestCase
 
         $uri = 'data:image/png;base64,'.$images['logo'];
 
-        $this->assertSame(1, substr_count($html, $uri), 'El logo va en el encabezado institucional');
+        // Modo «fondo» (SPEC-018): el logo va en el encabezado y, con `logo_fondo`, también como marca de agua.
+        $this->assertSame(2, substr_count($html, $uri), 'El logo va en el encabezado y en la marca de agua');
         $this->assertStringContainsString('class="logo-empresa"', $html);
-        $this->assertStringNotContainsString('id="watermark"', $html, 'El diseño original no lleva marca de agua');
+        $this->assertStringContainsString('id="watermark"', $html, 'Con logo_fondo el modo fondo pinta la marca de agua');
+
+        $sinFondo = view('pdf.third-parties.technical-sheet', [
+            'driver' => $driver,
+            'data' => $images,
+            'letterhead' => null,
+            'logo_fondo' => null,
+            'ocultar_marca' => false,
+        ])->render();
+
+        $this->assertSame(1, substr_count($sinFondo, $uri), 'Sin logo_fondo el logo solo va en el encabezado');
+        $this->assertStringNotContainsString('id="watermark"', $sinFondo);
     }
 
     /**

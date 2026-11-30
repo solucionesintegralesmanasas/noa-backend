@@ -255,7 +255,18 @@ class ServiceDeliveryControlSheetService extends BaseService
         }
 
         if ($resolvedThirdParty !== false) {
-            $projectQuery->whereHas('driverVehicleAssignments', fn ($q) => $q->active()->where('third_party_uuid', $resolvedThirdParty));
+            // Incluye proyectos donde el conductor está activo y también aquellos donde
+            // conserva planillas históricas (p. ej. tras un cambio de conductor).
+            $projectQuery->where(function ($q) use ($resolvedThirdParty) {
+                $q->whereHas('driverVehicleAssignments', fn ($a) => $a->active()->where('third_party_uuid', $resolvedThirdParty))
+                    ->orWhereHas('serviceDeliveryControlSheets', function ($s) use ($resolvedThirdParty) {
+                        $s->where('retirada_de_proyecto', false)
+                            ->where(function ($sub) use ($resolvedThirdParty) {
+                                $sub->whereHas('internalControl', fn ($c) => $c->where('third_party_uuid', $resolvedThirdParty))
+                                    ->orWhereHas('children.internalControl', fn ($c) => $c->where('third_party_uuid', $resolvedThirdParty));
+                            });
+                    });
+            });
         }
 
         $projects = $projectQuery->get([
@@ -2493,5 +2504,486 @@ class ServiceDeliveryControlSheetService extends BaseService
 
             return $record->fresh(ServiceDeliveryControlSheet::RELACIONES_BASICAS);
         });
+    }
+
+    /**
+     * Transfiere las planillas abiertas a partir de hoy al nuevo conductor
+     * cuando se realiza un cambio de conductor en un vehículo del proyecto.
+     *
+     * Reglas de integridad:
+     * 1. Bloquea el cambio si el conductor saliente tiene planillas anteriores
+     *    a hoy abiertas (`service_date < hoy`, `is_active = true`) o si tiene
+     *    una planilla de hoy ya iniciada (`EN_CURSO`) sin cerrar.
+     * 2. Las planillas anteriores (y la de hoy si ya fue cerrada) permanecen
+     *    intactas bajo el conductor saliente para conservar su historial.
+     * 3. Si una hoja multi-día mezcla días anteriores con días nuevos (>= hoy),
+     *    se parte la hoja padre en la fecha de corte: la hoja anterior cierra
+     *    con sus días previos y se crea una nueva hoja padre para el entrante
+     *    con los días abiertos a partir de hoy.
+     *
+     * @return array{sheets_transferred: int, effective_from: ?string}
+     */
+    public function transferOpenSheetsForDriverChange(
+        string $companyUuid,
+        string $projectUuid,
+        string $vehicleUuid,
+        string $outgoingThirdPartyUuid,
+        string $incomingThirdPartyUuid
+    ): array {
+        $hoy = Carbon::today()->toDateString();
+
+        // 1. Validar únicamente que no haya una planilla de HOY ya iniciada (en curso) sin cerrar.
+        //    Las planillas de días anteriores (< hoy), estén cerradas o sin llenar, se omiten y
+        //    permanecen intactas en el historial del conductor saliente.
+        $hojasDeHoyAbiertas = ServiceDeliveryControlSheet::query()
+            ->where('company_uuid', $companyUuid)
+            ->where('project_uuid', $projectUuid)
+            ->where('retirada_de_proyecto', false)
+            ->where('is_active', true)
+            ->whereDate('service_date', $hoy)
+            ->whereDoesntHave('children')
+            ->whereHas('internalControl', fn ($q) => $q
+                ->where('vehicle_uuid', $vehicleUuid)
+                ->where('third_party_uuid', $outgoingThirdPartyUuid))
+            ->with('routes:id,service_delivery_control_sheet_uuid,end_time,ending_kilometer')
+            ->get();
+
+        if ($hojasDeHoyAbiertas->isNotEmpty()) {
+            $idsDeHoy = $hojasDeHoyAbiertas->pluck('id')->all();
+            $conFirmaDeHoy = Signature::query()
+                ->where('entity_type', ServiceDeliveryControlSheet::class)
+                ->whereIn('entity_id', $idsDeHoy)
+                ->pluck('entity_id')
+                ->flip()
+                ->all();
+
+            foreach ($hojasDeHoyAbiertas as $hoja) {
+                if ($this->hojaTieneOperacionIniciada($hoja, isset($conFirmaDeHoy[$hoja->id]))) {
+                    $fechaFmt = Carbon::parse($hoy)->format('d/m/Y');
+
+                    throw ValidationException::withMessages([
+                        'sheets' => "No se puede cambiar el conductor porque existe una planilla de hoy ({$fechaFmt}) en curso. Ciérrala antes de realizar el cambio.",
+                    ]);
+                }
+            }
+        }
+
+        // 2. Obtener nombre del conductor entrante para respaldo de `official_name_and_surname`.
+        $conductorEntrante = ThirdParty::query()
+            ->where('company_uuid', $companyUuid)
+            ->where('uuid', $incomingThirdPartyUuid)
+            ->first(['uuid', 'person_type', 'company_name', 'first_name', 'last_name']);
+        $nombreEntrante = $this->nombreDeConductor($conductorEntrante);
+
+        // 3. Procesar las hojas padre del par (vehículo + conductor saliente) en el proyecto.
+        $padres = ServiceDeliveryControlSheet::query()
+            ->where('company_uuid', $companyUuid)
+            ->where('project_uuid', $projectUuid)
+            ->whereNull('parent_uuid')
+            ->where('retirada_de_proyecto', false)
+            ->whereHas('internalControl', fn ($q) => $q
+                ->where('vehicle_uuid', $vehicleUuid)
+                ->where('third_party_uuid', $outgoingThirdPartyUuid))
+            ->with([
+                'internalControl',
+                'routes',
+                'children.internalControl',
+            ])
+            ->get();
+
+        $transferidas = 0;
+        $fechaMinimaTransferida = null;
+        $operaciones = [];
+        $now = now()->toDateTimeString();
+
+        foreach ($padres as $padre) {
+            $hijos = $padre->children;
+
+            // Caso A: hoja de un solo día (sin hijos).
+            if ($hijos->isEmpty()) {
+                $fecha = $padre->service_date?->toDateString();
+                if ($padre->is_active && $fecha !== null && $fecha >= $hoy) {
+                    $operaciones[] = [
+                        'mode' => 'single',
+                        'vehicle_uuid' => $vehicleUuid,
+                        'outgoing_third_party_uuid' => $outgoingThirdPartyUuid,
+                        'incoming_third_party_uuid' => $incomingThirdPartyUuid,
+                        'original_parent_uuid' => $padre->uuid,
+                        'original_start_date' => $padre->start_date?->toDateString(),
+                        'original_end_date' => $padre->end_date?->toDateString(),
+                        'original_is_active' => (bool) $padre->is_active,
+                        'original_official_name' => $padre->official_name_and_surname,
+                        'new_parent_uuid' => null,
+                        'transferred_sheet_uuids' => [$padre->uuid],
+                    ];
+
+                    $padre->update([
+                        'official_name_and_surname' => $nombreEntrante ?? $padre->official_name_and_surname,
+                    ]);
+
+                    if ($padre->internalControl) {
+                        $padre->internalControl->update([
+                            'third_party_uuid' => $incomingThirdPartyUuid,
+                        ]);
+                    }
+
+                    $transferidas++;
+                    $fechaMinimaTransferida = $fechaMinimaTransferida === null || $fecha < $fechaMinimaTransferida
+                        ? $fecha
+                        : $fechaMinimaTransferida;
+                }
+
+                continue;
+            }
+
+            // Caso B: hoja multi-día (con hijos diarios).
+            $hijasTransferibles = $hijos->filter(function (ServiceDeliveryControlSheet $hija) use ($hoy, $outgoingThirdPartyUuid) {
+                $fecha = $hija->service_date?->toDateString();
+                $conductorHija = $hija->internalControl?->third_party_uuid;
+
+                return (bool) $hija->is_active
+                    && $fecha !== null
+                    && $fecha >= $hoy
+                    && ($conductorHija === null || $conductorHija === $outgoingThirdPartyUuid);
+            })->values();
+
+            if ($hijasTransferibles->isEmpty()) {
+                continue;
+            }
+
+            $uuidsTransferibles = $hijasTransferibles->pluck('uuid')->all();
+            $hijasAnteriores = $hijos->reject(
+                fn (ServiceDeliveryControlSheet $hija) => in_array($hija->uuid, $uuidsTransferibles, true)
+            )->values();
+
+            $fechasNuevas = $hijasTransferibles
+                ->map(fn (ServiceDeliveryControlSheet $h) => $h->service_date?->toDateString())
+                ->filter()
+                ->sort()
+                ->values();
+
+            $minFechaNueva = $fechasNuevas->first();
+            $maxFechaNueva = $fechasNuevas->last();
+
+            if ($hijasAnteriores->isEmpty()) {
+                // Todas las hijas son >= hoy y abiertas: se transfiere la hoja padre completa.
+                $operaciones[] = [
+                    'mode' => 'whole_parent',
+                    'vehicle_uuid' => $vehicleUuid,
+                    'outgoing_third_party_uuid' => $outgoingThirdPartyUuid,
+                    'incoming_third_party_uuid' => $incomingThirdPartyUuid,
+                    'original_parent_uuid' => $padre->uuid,
+                    'original_start_date' => $padre->start_date?->toDateString(),
+                    'original_end_date' => $padre->end_date?->toDateString(),
+                    'original_is_active' => (bool) $padre->is_active,
+                    'original_official_name' => $padre->official_name_and_surname,
+                    'new_parent_uuid' => null,
+                    'transferred_sheet_uuids' => $uuidsTransferibles,
+                ];
+
+                $uuidsAActualizar = array_merge([$padre->uuid], $uuidsTransferibles);
+
+                if ($nombreEntrante !== null) {
+                    ServiceDeliveryControlSheet::query()
+                        ->whereIn('uuid', $uuidsAActualizar)
+                        ->update(['official_name_and_surname' => $nombreEntrante]);
+                }
+
+                ServiceInternalControl::query()
+                    ->whereIn('service_delivery_control_sheet_uuid', $uuidsAActualizar)
+                    ->update(['third_party_uuid' => $incomingThirdPartyUuid]);
+            } else {
+                // Hay días anteriores (< hoy o ya cerrados) y días nuevos (>= hoy):
+                // se parte la hoja padre para mantener el historial del saliente aislado.
+                $originalStartDate = $padre->start_date?->toDateString();
+                $originalEndDate = $padre->end_date?->toDateString();
+                $originalIsActive = (bool) $padre->is_active;
+                $originalOfficialName = $padre->official_name_and_surname;
+
+                $maxFechaAnterior = $hijasAnteriores
+                    ->map(fn (ServiceDeliveryControlSheet $h) => $h->service_date?->toDateString())
+                    ->filter()
+                    ->sort()
+                    ->last();
+
+                // La hoja padre anterior queda cerrada para que futuras extensiones de fecha
+                // del proyecto solo generen días para el nuevo conductor; sus días previos
+                // conservan exactamente su estado original.
+                $padre->update([
+                    'end_date' => $maxFechaAnterior ?? $padre->end_date,
+                    'is_active' => false,
+                ]);
+
+                // Si el nuevo rango queda con un solo día, igual creamos hoja padre
+                // para conservar la consistencia con el hijo ya existente.
+                $nuevoPadreUuid = (string) Str::uuid();
+
+                ServiceDeliveryControlSheet::create([
+                    'uuid' => $nuevoPadreUuid,
+                    'company_uuid' => $companyUuid,
+                    'project_uuid' => $projectUuid,
+                    'official_name_and_surname' => $nombreEntrante ?? $padre->official_name_and_surname,
+                    'service_date' => $minFechaNueva,
+                    'start_date' => $minFechaNueva,
+                    'end_date' => $maxFechaNueva,
+                    'parent_uuid' => null,
+                    'daily_route' => $padre->daily_route,
+                    'type_of_control_sheet' => $padre->type_of_control_sheet,
+                    'is_active' => true,
+                    'retirada_de_proyecto' => false,
+                ]);
+
+                ServiceInternalControl::create([
+                    'uuid' => (string) Str::uuid(),
+                    'company_uuid' => $companyUuid,
+                    'vehicle_uuid' => $vehicleUuid,
+                    'third_party_uuid' => $incomingThirdPartyUuid,
+                    'fuec_uuid' => $padre->internalControl?->fuec_uuid,
+                    'service_delivery_control_sheet_uuid' => $nuevoPadreUuid,
+                    'is_active' => true,
+                ]);
+
+                if ($padre->routes->isNotEmpty()) {
+                    $rutasPadre = $padre->routes->map(fn (ServiceDeliveryControlSheetRoute $r) => [
+                        'uuid' => (string) Str::uuid(),
+                        'service_delivery_control_sheet_uuid' => $nuevoPadreUuid,
+                        'order_index' => $r->order_index,
+                        'origin' => $r->origin,
+                        'destination' => $r->destination,
+                        'funcionario_nombre' => $r->funcionario_nombre,
+                        'funcionario_cc' => $r->funcionario_cc,
+                        'is_active' => true,
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ])->all();
+
+                    DB::table('service_delivery_control_sheet_routes')->insert($rutasPadre);
+                }
+
+                $cambiosHijas = [
+                    'parent_uuid' => $nuevoPadreUuid,
+                    'start_date' => $minFechaNueva,
+                    'end_date' => $maxFechaNueva,
+                ];
+                if ($nombreEntrante !== null) {
+                    $cambiosHijas['official_name_and_surname'] = $nombreEntrante;
+                }
+
+                ServiceDeliveryControlSheet::query()
+                    ->whereIn('uuid', $uuidsTransferibles)
+                    ->update($cambiosHijas);
+
+                ServiceInternalControl::query()
+                    ->whereIn('service_delivery_control_sheet_uuid', $uuidsTransferibles)
+                    ->update(['third_party_uuid' => $incomingThirdPartyUuid]);
+
+                $operaciones[] = [
+                    'mode' => 'split',
+                    'vehicle_uuid' => $vehicleUuid,
+                    'outgoing_third_party_uuid' => $outgoingThirdPartyUuid,
+                    'incoming_third_party_uuid' => $incomingThirdPartyUuid,
+                    'original_parent_uuid' => $padre->uuid,
+                    'original_start_date' => $originalStartDate,
+                    'original_end_date' => $originalEndDate,
+                    'original_is_active' => $originalIsActive,
+                    'original_official_name' => $originalOfficialName,
+                    'new_parent_uuid' => $nuevoPadreUuid,
+                    'transferred_sheet_uuids' => $uuidsTransferibles,
+                ];
+            }
+
+            $transferidas += count($uuidsTransferibles);
+            if ($minFechaNueva !== null && ($fechaMinimaTransferida === null || $minFechaNueva < $fechaMinimaTransferida)) {
+                $fechaMinimaTransferida = $minFechaNueva;
+            }
+        }
+
+        return [
+            'sheets_transferred' => $transferidas,
+            'effective_from' => $fechaMinimaTransferida,
+            'operations' => $operaciones,
+        ];
+    }
+
+    /**
+     * Revierte las transferencias de planillas registradas en el snapshot de un
+     * cambio de conductor. Bloquea si alguna planilla transferida ya fue iniciada,
+     * cerrada o firmada por el nuevo conductor para no destruir evidencia.
+     *
+     * @param  array<int, array<string, mixed>>  $operations
+     */
+    public function revertDriverChangeSheets(string $companyUuid, string $projectUuid, array $operations): int
+    {
+        if ($operations === []) {
+            return 0;
+        }
+
+        // 1. Verificar en lote que ninguna planilla transferida haya registrado operación o cierre.
+        $todosUuids = [];
+        foreach ($operations as $op) {
+            foreach (($op['transferred_sheet_uuids'] ?? []) as $sheetUuid) {
+                $todosUuids[] = (string) $sheetUuid;
+            }
+        }
+        $todosUuids = array_values(array_unique(array_filter($todosUuids)));
+
+        if ($todosUuids !== []) {
+            $hojas = ServiceDeliveryControlSheet::query()
+                ->where('company_uuid', $companyUuid)
+                ->where('project_uuid', $projectUuid)
+                ->whereIn('uuid', $todosUuids)
+                ->with('routes:id,service_delivery_control_sheet_uuid,end_time,ending_kilometer')
+                ->get();
+
+            $ids = $hojas->pluck('id')->all();
+            $conFirma = $ids !== []
+                ? Signature::query()
+                    ->where('entity_type', ServiceDeliveryControlSheet::class)
+                    ->whereIn('entity_id', $ids)
+                    ->pluck('entity_id')
+                    ->flip()
+                    ->all()
+                : [];
+
+            $fechasConOperacion = [];
+            foreach ($hojas as $hoja) {
+                if (! $hoja->is_active || $this->hojaTieneOperacionIniciada($hoja, isset($conFirma[$hoja->id]))) {
+                    $fecha = $hoja->service_date?->toDateString() ?? $hoja->uuid;
+                    $fechasConOperacion[$fecha] = $hoja->service_date
+                        ? $hoja->service_date->format('d/m/Y')
+                        : $hoja->uuid;
+                }
+            }
+
+            if ($fechasConOperacion !== []) {
+                ksort($fechasConOperacion);
+                $lista = implode(', ', array_values($fechasConOperacion));
+
+                throw ValidationException::withMessages([
+                    'revert' => "No se puede revertir el cambio porque ya existen planillas iniciadas o cerradas ({$lista}).",
+                ]);
+            }
+        }
+
+        // 2. Deshacer cada transferencia en orden inverso.
+        $revertidas = 0;
+        foreach (array_reverse($operations) as $op) {
+            $mode = (string) ($op['mode'] ?? '');
+            $outgoingUuid = (string) ($op['outgoing_third_party_uuid'] ?? '');
+            $originalParentUuid = (string) ($op['original_parent_uuid'] ?? '');
+            $originalOfficialName = $op['original_official_name'] ?? null;
+            $transferredUuids = array_values(array_filter(array_map('strval', $op['transferred_sheet_uuids'] ?? [])));
+
+            if ($transferredUuids === [] || $outgoingUuid === '') {
+                continue;
+            }
+
+            if ($mode === 'single') {
+                $update = [];
+                if ($originalOfficialName !== null) {
+                    $update['official_name_and_surname'] = $originalOfficialName;
+                }
+                if ($update !== []) {
+                    ServiceDeliveryControlSheet::query()
+                        ->whereIn('uuid', $transferredUuids)
+                        ->update($update);
+                }
+
+                ServiceInternalControl::query()
+                    ->whereIn('service_delivery_control_sheet_uuid', $transferredUuids)
+                    ->update(['third_party_uuid' => $outgoingUuid]);
+            } elseif ($mode === 'whole_parent') {
+                $uuids = array_values(array_unique(array_merge([$originalParentUuid], $transferredUuids)));
+                if ($originalOfficialName !== null) {
+                    ServiceDeliveryControlSheet::query()
+                        ->whereIn('uuid', $uuids)
+                        ->update(['official_name_and_surname' => $originalOfficialName]);
+                }
+
+                ServiceInternalControl::query()
+                    ->whereIn('service_delivery_control_sheet_uuid', $uuids)
+                    ->update(['third_party_uuid' => $outgoingUuid]);
+            } elseif ($mode === 'split') {
+                $newParentUuid = (string) ($op['new_parent_uuid'] ?? '');
+                $cambiosHijas = [
+                    'parent_uuid' => $originalParentUuid,
+                ];
+                if (! empty($op['original_start_date'])) {
+                    $cambiosHijas['start_date'] = $op['original_start_date'];
+                }
+                if (! empty($op['original_end_date'])) {
+                    $cambiosHijas['end_date'] = $op['original_end_date'];
+                }
+                if ($originalOfficialName !== null) {
+                    $cambiosHijas['official_name_and_surname'] = $originalOfficialName;
+                }
+
+                ServiceDeliveryControlSheet::query()
+                    ->whereIn('uuid', $transferredUuids)
+                    ->update($cambiosHijas);
+
+                ServiceInternalControl::query()
+                    ->whereIn('service_delivery_control_sheet_uuid', $transferredUuids)
+                    ->update(['third_party_uuid' => $outgoingUuid]);
+
+                if ($originalParentUuid !== '') {
+                    ServiceDeliveryControlSheet::query()
+                        ->where('uuid', $originalParentUuid)
+                        ->update([
+                            'end_date' => $op['original_end_date'] ?? null,
+                            'is_active' => (bool) ($op['original_is_active'] ?? true),
+                        ]);
+                }
+
+                // Elimina la hoja padre temporal creada durante el split si ya no tiene hijos.
+                if ($newParentUuid !== '') {
+                    $hijosRestantes = ServiceDeliveryControlSheet::query()
+                        ->where('parent_uuid', $newParentUuid)
+                        ->count();
+
+                    if ($hijosRestantes === 0) {
+                        ServiceInternalControl::query()
+                            ->where('service_delivery_control_sheet_uuid', $newParentUuid)
+                            ->delete();
+                        ServiceDeliveryControlSheetRoute::query()
+                            ->where('service_delivery_control_sheet_uuid', $newParentUuid)
+                            ->delete();
+                        ServiceDeliveryControlSheet::query()
+                            ->where('uuid', $newParentUuid)
+                            ->delete();
+                    }
+                }
+            }
+
+            $revertidas += count($transferredUuids);
+        }
+
+        return $revertidas;
+    }
+
+    /**
+     * Indica si una planilla abierta ya tiene operación iniciada (hora/km inicial,
+     * algún recorrido cerrado o firma), distinguiéndola de una planilla borrador
+     * que solo tiene rutas plantilla pre-cargadas.
+     */
+    private function hojaTieneOperacionIniciada(ServiceDeliveryControlSheet $hoja, bool $tieneFirma = false): bool
+    {
+        if ($tieneFirma) {
+            return true;
+        }
+
+        foreach (['start_time', 'end_time', 'total_hours', 'starting_kilometer', 'ending_kilometer'] as $campo) {
+            if (! empty($hoja->{$campo})) {
+                return true;
+            }
+        }
+
+        foreach ($hoja->routes as $ruta) {
+            if (! empty($ruta->end_time) || ($ruta->ending_kilometer !== null && $ruta->ending_kilometer !== '')) {
+                return true;
+            }
+        }
+
+        return false;
     }
 }

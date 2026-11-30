@@ -54,6 +54,12 @@ class PreventiveMaintenanceService
         ],
     ];
 
+    /**
+     * Margen para dar por cumplido un hito cuando el servicio se adelantó.
+     * Coincide con el umbral del estado PROXIMO (1.500 km).
+     */
+    private const KM_TOLERANCIA_HITO = 1500;
+
     public function __construct(
         private readonly VehicleService $vehicleService,
         private readonly VehicleInspectionService $vehicleInspectionService,
@@ -76,10 +82,12 @@ class PreventiveMaintenanceService
         // 1. Obtener el kilometraje actual integrando todas las fuentes
         $mileage = $this->resolveCurrentMileage($vehicleUuid);
 
-        // 2. Último mantenimiento preventivo real del vehículo (una sola consulta)
+        // 2. Último mantenimiento preventivo FINALIZADO del vehículo (una sola consulta).
+        // Un preventivo pendiente o anulado no cumple hitos.
         $lastPreventive = $this->maintenanceService->query()
             ->where('vehicle_uuid', $vehicleUuid)
             ->where('maintenance_type', 'PREVENTIVA')
+            ->where('status', 'Finalizado')
             ->orderBy('mileage', 'desc')
             ->first();
 
@@ -91,18 +99,27 @@ class PreventiveMaintenanceService
         $forecasts = [];
 
         foreach (self::MAINTENANCE_PLANS as $plan) {
-            // Base = el último hito cerrado del intervalo según el mantenimiento preventivo real.
-            // Ej: último preventivo en 32.000 km e intervalo 30.000 → base 30.000, próximo 60.000.
-            $baseMileage = intdiv($lastPreventiveMileage, $plan['interval_km']) * $plan['interval_km'];
+            // Hito cumplido = múltiplo del intervalo que alcanzó el último preventivo.
+            // Ej: último preventivo en 32.000 km e intervalo 30.000 → hito 30.000, próximo 60.000.
+            $milestoneFulfilled = intdiv($lastPreventiveMileage, $plan['interval_km']) * $plan['interval_km'];
 
-            $nextDueMileage = $baseMileage + $plan['interval_km'];
+            $nextDueMileage = $milestoneFulfilled + $plan['interval_km'];
+
+            // Servicio anticipado: si se hizo dentro de la tolerancia antes del hito,
+            // el hito también queda cumplido y se avanza al siguiente. Sin esto, un
+            // preventivo registrado 170 km antes del hito lo deja "próximo" al instante.
+            if ($lastPreventiveMileage > 0
+                && $nextDueMileage - $lastPreventiveMileage <= self::KM_TOLERANCIA_HITO) {
+                $milestoneFulfilled = $nextDueMileage;
+                $nextDueMileage += $plan['interval_km'];
+            }
 
             $kmRemaining = $nextDueMileage - $mileage['current'];
 
             $status = 'OPTIMO';
             if ($kmRemaining <= 0) {
                 $status = 'VENCIDO';
-            } elseif ($kmRemaining <= 1500) {
+            } elseif ($kmRemaining <= self::KM_TOLERANCIA_HITO) {
                 $status = 'PROXIMO';
             }
 
@@ -110,7 +127,7 @@ class PreventiveMaintenanceService
             if ($kmRemaining <= 0) {
                 $progressPercentage = 100;
             } else {
-                $kmPassed = $mileage['current'] - $baseMileage;
+                $kmPassed = $mileage['current'] - $milestoneFulfilled;
                 if ($kmPassed > 0) {
                     $progressPercentage = min(100, (int) round(($kmPassed / $plan['interval_km']) * 100));
                 }
@@ -121,8 +138,10 @@ class PreventiveMaintenanceService
                 'plan_name' => $plan['name'],
                 'description' => $plan['description'],
                 'interval_km' => $plan['interval_km'],
-                'last_maintenance_mileage' => $baseMileage,
+                'last_maintenance_mileage' => $lastPreventiveMileage,
                 'last_maintenance_date' => $lastPreventiveDate,
+                'milestone_fulfilled' => $milestoneFulfilled > 0 ? $milestoneFulfilled : null,
+                'milestone_fulfilled_date' => $milestoneFulfilled > 0 ? $lastPreventiveDate : null,
                 'current_mileage' => $mileage['current'],
                 'next_due_mileage' => $nextDueMileage,
                 'km_remaining' => $kmRemaining,

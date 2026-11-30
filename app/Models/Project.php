@@ -21,8 +21,11 @@ use Spatie\MediaLibrary\HasMedia;
  * Proyecto maestro que agrupa a varios conductores (terceros) y varios vehículos.
  *
  * @author   Darwin Montes
+ *
  * @version  1.0.0
+ *
  * @since    1.0.0
+ *
  * @created  2026-09-01
  */
 class Project extends Model implements HasMedia
@@ -112,6 +115,14 @@ class Project extends Model implements HasMedia
     public function driverVehicleAssignments(): HasMany
     {
         return $this->hasMany(ProjectDriverVehicle::class, 'project_uuid', 'uuid');
+    }
+
+    /**
+     * Obtiene las hojas de control de prestación de servicios asociadas al proyecto.
+     */
+    public function serviceDeliveryControlSheets(): HasMany
+    {
+        return $this->hasMany(ServiceDeliveryControlSheet::class, 'project_uuid', 'uuid');
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace App\Http\Controllers\Api\V1\Projects;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\Projects\Project\ChangeProjectDriverRequest;
 use App\Http\Requests\Projects\Project\StoreProjectRequest;
 use App\Http\Requests\Projects\Project\UpdateProjectRequest;
 use App\Services\Projects\ProjectService;
@@ -17,8 +18,11 @@ use OpenApi\Attributes as OA;
  * de conductores y vehículos.
  *
  * @author   Darwin Montes
+ *
  * @version  1.0.0
+ *
  * @since    1.0.0
+ *
  * @created  2026-09-01
  */
 class ProjectController extends Controller
@@ -196,6 +200,81 @@ class ProjectController extends Controller
             $updated = $this->projectService->updateProject($uuid, $data);
 
             return $this->successResponse($updated, 'Proyecto actualizado con éxito.');
+        } catch (\Throwable $e) {
+            return $this->handleException($e);
+        }
+    }
+
+    #[OA\Post(
+        path: '/api/v1/projects/{uuid}/change-driver',
+        summary: 'Cambiar el conductor asignado a un vehículo del proyecto y transferir sus planillas abiertas desde hoy',
+        operationId: 'changeProjectDriver',
+        tags: ['Proyectos'],
+        security: [['bearerAuth' => []]],
+        parameters: [
+            new OA\Parameter(name: 'uuid', in: 'path', required: true, schema: new OA\Schema(type: 'string', format: 'uuid')),
+        ],
+        requestBody: new OA\RequestBody(
+            required: true,
+            content: new OA\JsonContent(
+                required: ['vehicle_uuid', 'outgoing_third_party_uuid', 'incoming_third_party_uuid'],
+                properties: [
+                    new OA\Property(property: 'company_uuid', type: 'string', format: 'uuid'),
+                    new OA\Property(property: 'vehicle_uuid', type: 'string', format: 'uuid'),
+                    new OA\Property(property: 'outgoing_third_party_uuid', type: 'string', format: 'uuid'),
+                    new OA\Property(property: 'incoming_third_party_uuid', type: 'string', format: 'uuid'),
+                ]
+            )
+        ),
+        responses: [
+            new OA\Response(response: 200, description: 'Cambio de conductor aplicado con éxito.'),
+            new OA\Response(response: 404, description: 'Proyecto no encontrado.'),
+            new OA\Response(response: 422, description: 'Planillas pendientes por cerrar o datos inválidos.'),
+        ]
+    )]
+    public function changeDriver(ChangeProjectDriverRequest $request, string $uuid): JsonResponse
+    {
+        try {
+            $record = $this->projectService->getProjectByUuid($uuid);
+            if (! $record) {
+                return $this->errorResponse('El proyecto solicitado no existe.', 404);
+            }
+
+            $result = $this->projectService->changeDriver($uuid, $request->validated());
+
+            return $this->successResponse($result, 'Cambio de conductor aplicado con éxito.');
+        } catch (\Throwable $e) {
+            return $this->handleException($e);
+        }
+    }
+
+    #[OA\Post(
+        path: '/api/v1/projects/{uuid}/driver-changes/{changeUuid}/revert',
+        summary: 'Revertir un cambio o intercambio de conductor del proyecto',
+        operationId: 'revertProjectDriverChange',
+        tags: ['Proyectos'],
+        security: [['bearerAuth' => []]],
+        parameters: [
+            new OA\Parameter(name: 'uuid', in: 'path', required: true, schema: new OA\Schema(type: 'string', format: 'uuid')),
+            new OA\Parameter(name: 'changeUuid', in: 'path', required: true, schema: new OA\Schema(type: 'string', format: 'uuid')),
+        ],
+        responses: [
+            new OA\Response(response: 200, description: 'Cambio de conductor revertido con éxito.'),
+            new OA\Response(response: 404, description: 'Proyecto no encontrado.'),
+            new OA\Response(response: 422, description: 'El cambio ya fue revertido o las planillas ya tienen operación.'),
+        ]
+    )]
+    public function revertDriverChange(string $uuid, string $changeUuid): JsonResponse
+    {
+        try {
+            $record = $this->projectService->getProjectByUuid($uuid);
+            if (! $record) {
+                return $this->errorResponse('El proyecto solicitado no existe.', 404);
+            }
+
+            $result = $this->projectService->revertDriverChange($uuid, $changeUuid);
+
+            return $this->successResponse($result, 'Cambio de conductor revertido con éxito.');
         } catch (\Throwable $e) {
             return $this->handleException($e);
         }

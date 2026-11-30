@@ -634,6 +634,12 @@ Route::prefix('v1')->group(function () {
             Route::post('/', [ProjectController::class, 'store'])->name('api.v1.projects.store');
             Route::get('/{uuid}', [ProjectController::class, 'show'])->name('api.v1.projects.show');
             Route::put('/{uuid}', [ProjectController::class, 'update'])->name('api.v1.projects.update');
+            Route::post('/{uuid}/change-driver', [ProjectController::class, 'changeDriver'])
+                ->middleware(['permission:projects.update', 'permission:service_delivery_control_sheets.update'])
+                ->name('api.v1.projects.change-driver');
+            Route::post('/{uuid}/driver-changes/{changeUuid}/revert', [ProjectController::class, 'revertDriverChange'])
+                ->middleware(['permission:projects.update', 'permission:service_delivery_control_sheets.update'])
+                ->name('api.v1.projects.driver-changes.revert');
             Route::delete('/{uuid}', [ProjectController::class, 'destroy'])->name('api.v1.projects.destroy');
         });
 
@@ -1194,6 +1200,13 @@ Route::prefix('v1')->group(function () {
                 Route::get('/', [\App\Http\Controllers\Api\V1\Reports\VehicleActivityReportController::class, 'index'])->middleware('permission:reports.vehicle_activity.index')->name('api.v1.reports.vehicle-activity.index');
                 Route::get('/excel', [\App\Http\Controllers\Api\V1\Reports\VehicleActivityReportController::class, 'excel'])->middleware('permission:reports.vehicle_activity.export-excel')->name('api.v1.reports.vehicle-activity.excel');
                 Route::get('/pdf', [\App\Http\Controllers\Api\V1\Reports\VehicleActivityReportController::class, 'pdf'])->middleware('permission:reports.vehicle_activity.export-pdf')->name('api.v1.reports.vehicle-activity.pdf');
+            });
+            Route::prefix('mileage')->group(function () {
+                Route::get('/', [\App\Http\Controllers\Api\V1\Reports\MileageReportController::class, 'index'])->middleware('permission:reports.mileage.index')->name('api.v1.reports.mileage.index');
+                Route::get('/detail', [\App\Http\Controllers\Api\V1\Reports\MileageReportController::class, 'detail'])->middleware('permission:reports.mileage.index')->name('api.v1.reports.mileage.detail');
+                Route::get('/catalogs/drivers', [\App\Http\Controllers\Api\V1\Reports\MileageReportController::class, 'drivers'])->middleware('permission:reports.mileage.index')->name('api.v1.reports.mileage.drivers');
+                Route::get('/excel', [\App\Http\Controllers\Api\V1\Reports\MileageReportController::class, 'excel'])->middleware('permission:reports.mileage.export-excel')->name('api.v1.reports.mileage.excel');
+                Route::get('/pdf', [\App\Http\Controllers\Api\V1\Reports\MileageReportController::class, 'pdf'])->middleware('permission:reports.mileage.export-pdf')->name('api.v1.reports.mileage.pdf');
             });
         });
 

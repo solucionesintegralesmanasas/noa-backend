@@ -235,6 +235,9 @@ class PermissionSeeder extends Seeder
             'reports.vehicle_activity.index' => ['module' => 'Reportes', 'description' => 'Ver el reporte de actividad vehicular'],
             'reports.vehicle_activity.export-excel' => ['module' => 'Reportes', 'description' => 'Exportar el reporte de actividad vehicular a Excel'],
             'reports.vehicle_activity.export-pdf' => ['module' => 'Reportes', 'description' => 'Exportar el reporte de actividad vehicular a PDF'],
+            'reports.mileage.index' => ['module' => 'Reportes', 'description' => 'Ver el reporte de kilometraje'],
+            'reports.mileage.export-excel' => ['module' => 'Reportes', 'description' => 'Exportar el reporte de kilometraje a Excel'],
+            'reports.mileage.export-pdf' => ['module' => 'Reportes', 'description' => 'Exportar el reporte de kilometraje a PDF'],
 
             // --- Resultados de Inspección ---
             'inspection_results.index'  => ['module' => 'Resultados de Inspección', 'description' => 'Listar todos los resultados de inspección'],

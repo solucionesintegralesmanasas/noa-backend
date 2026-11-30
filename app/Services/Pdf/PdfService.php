@@ -555,6 +555,7 @@ class PdfService
         'recibo_administracion',
         'reporte_vehiculos',
         'reporte_actividad_vehicular',
+        'reporte_kilometraje',
         'ficha_tecnica_tercero',
         'inspeccion_preoperacional',
         'contrato_laboral',
@@ -2235,7 +2236,7 @@ class PdfService
 
         // El render tiene presupuesto de 0 consultas (ReporteVehiculosConsultasTest):
         // solo se usa la empresa si ya viene cargada en los filtros, nunca se consulta aquí.
-        $reportCompany = ($filtros['company'] ?? null) instanceof object ? $filtros['company'] : null;
+        $reportCompany = is_object($filtros['company'] ?? null) ? $filtros['company'] : null;
         $reportLogoModel = self::logoParaMarca($reportCompany);
         $identidad = $reportCompany ? $this->identidadEmpresa($reportCompany, $reportLogoModel) : ['logo_data_url' => null, 'empresa_siglas' => null];
 
@@ -2265,7 +2266,7 @@ class PdfService
      */
     public function generateVehicleActivityReportPdf($filas, array $filtros = []): array
     {
-        $reportCompany = ($filtros['company'] ?? null) instanceof object ? $filtros['company'] : null;
+        $reportCompany = is_object($filtros['company'] ?? null) ? $filtros['company'] : null;
         $reportLogoModel = self::logoParaMarca($reportCompany);
         $identidad = $reportCompany ? $this->identidadEmpresa($reportCompany, $reportLogoModel) : ['logo_data_url' => null, 'empresa_siglas' => null];
 
@@ -2282,6 +2283,34 @@ class PdfService
         return [
             'pdf' => $pdf,
             'file_name' => self::nombreArchivo('Reporte de Actividad Vehicular', now()->format('d-m-Y H:i')),
+        ];
+    }
+
+    /**
+     * Genera el PDF del reporte de kilometraje (resumen agrupado o detalle).
+     *
+     * El render no consulta: la empresa viene precargada en los filtros desde el controlador.
+     */
+    public function generateMileageReportPdf(array $resumenData, $detalle, array $filtros = []): array
+    {
+        $reportCompany = is_object($filtros['company'] ?? null) ? $filtros['company'] : null;
+        $reportLogoModel = self::logoParaMarca($reportCompany);
+        $identidad = $reportCompany ? $this->identidadEmpresa($reportCompany, $reportLogoModel) : ['logo_data_url' => null, 'empresa_siglas' => null];
+
+        $pdf = Pdf::loadView('pdf.fleet.mileage-report', $this->conMarca([
+            'resumenData' => $resumenData,
+            'detalle' => $detalle,
+            'filtros' => $filtros,
+            'company' => $reportCompany,
+            'logo_data_url' => $identidad['logo_data_url'],
+            'empresa_siglas' => $identidad['empresa_siglas'],
+        ], $reportCompany, 'reporte_kilometraje', $reportLogoModel));
+        $pdf->setPaper('letter', 'landscape');
+        $this->sellarPaginado($pdf);
+
+        return [
+            'pdf' => $pdf,
+            'file_name' => self::nombreArchivo('Reporte de Kilometraje', now()->format('d-m-Y H:i')),
         ];
     }
 
